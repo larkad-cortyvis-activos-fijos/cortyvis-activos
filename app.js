@@ -1,7 +1,7 @@
 'use strict';
 /* Verificación de activos fijos · L'Arkad · Cortyvis 2026
    App web sin conexión. Los datos del cliente se cargan desde un paquete local y se guardan solo en este teléfono. */
-const APP_VER = '1.0.0';
+const APP_VER = '1.1.0';
 const $ = s => document.querySelector(s);
 const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
@@ -14,6 +14,16 @@ const VEST = { ORIGINAL: 'Por confirmar', CONFIRMADO: 'Confirmado', PROPUESTO: '
 const ROLES = { PRINCIPAL: 'Principal', MEJORA: 'Mejora', ACCESORIO: 'Accesorio', UNIDAD: 'Unidad de cuenta agrupada', MODULO: 'Módulo' };
 const MOTIVOS = ['La serie de la placa coincide con esta cuenta', 'Por descripción, marca y modelo', 'Por ubicación / centro de costo', 'Informado por técnico de Cortyvis', 'Máquina encontrada en planta (no estaba vinculada)', 'Otro (detallar)'];
 const EST_FIS = ['ACTIVO', 'INACTIVO', 'CHATARRA', 'DESARMADA'];
+const ORIGEN = { SUGERIDO: 'Sugerido L´Arkad', LEVANTAMIENTO: '1er levantamiento', ELEGIDO_LISTA: 'Elegido de la lista', SERIE_PLACA: 'Por serie de la placa', REASIGNADO: 'Búsqueda manual', AGREGADO: 'Agregado', NUEVO: 'Máquina nueva' };
+const CONF_COL = { ALTA: 'st-CERRADA', MEDIA: 'st-EN_PROCESO', BAJA: 'st-ETIQUETADA_PEND', 'SIN CUENTA LIBRE': 'st-PENDIENTE', 'SIN SUGERENCIA': 'st-NO_ENCONTRADA' };
+/* Serie útil para comparar: al menos 4 caracteres y que no sea un año (en el levantamiento a veces se anotó el año como serie) */
+const serieUtil = s => { const n = norm(s); return n.length >= 4 && !/^(19|20)\d\d$/.test(n) ? n : ''; };
+/* La placa está lista para decidir el código: serie escrita y foto, o placa ilegible con motivo */
+const placaLista = st => (st.placa.ilegible && st.placa.motivoIlegible.trim()) || (serieUtil(st.placa.serie) && st.fotos.PLACA);
+function cuentasPorSerie(serie) {
+  const s = serieUtil(serie); if (!s) return [];
+  return [...S.cuentas.values()].filter(c => serieUtil(c.serie) === s || (s.length >= 5 && norm(c.nombre).includes(s)));
+}
 
 /* ---------------- IndexedDB ---------------- */
 const DB = {
@@ -66,7 +76,7 @@ function secciones() {
 function defState(b) {
   return { id: b.id, planta: b.planta, seccion: b.seccion, nuevo: false, base: null, existe: null, placa: { serie: '', marca: '', modelo: '', anio: '', ilegible: false, motivoIlegible: '' },
     modeloFoto: null, estadoFisico: '', ubicacionOk: null, ubicacionNueva: '', obs: '', tecnico: { req: false, motivo: '' },
-    vinculos: b.codContOrig ? [{ cod: b.codContOrig, rol: 'PRINCIPAL', unidad: '', estado: 'ORIGINAL', origen: 'LEVANTAMIENTO', motivo: '', reemplaza: '', ts: '' }] : [],
+    vinculos: b.sug && b.sug.cod ? [{ cod: b.sug.cod, rol: 'PRINCIPAL', unidad: '', estado: 'ORIGINAL', origen: 'SUGERIDO', conf: b.sug.conf, motivo: '', reemplaza: '', ts: '' }] : [],
     sinCuenta: false, moduloDe: '', codNuevo: '', sticker: { escaneado: false, ts: '' }, fotos: {}, verificador: '', actualizado: '', touched: false };
 }
 function getSt(id) { let st = S.st.get(id); if (!st) { const b = base(id); if (!b) return null; st = defState(b); } return st; }
@@ -88,7 +98,7 @@ function faltantes(st) {
   if (!(st.fotos.PLACA || (st.placa.ilegible && st.placa.motivoIlegible.trim()))) f.push('foto de la placa (o motivo de placa ilegible)');
   if (st.nuevo ? !st.fotos.MODELO : !(st.modeloFoto === 'ACTUAL' || (st.modeloFoto === 'NUEVA' && st.fotos.MODELO))) f.push('foto del modelo');
   if (!st.estadoFisico) f.push('estado físico');
-  if (activos(st).length ? st.vinculos.some(v => v.estado === 'ORIGINAL') : !st.sinCuenta) f.push(activos(st).length ? 'confirmar o cambiar la cuenta contable' : 'vincular cuenta o marcar "sin cuenta"');
+  if (activos(st).length ? st.vinculos.some(v => v.estado === 'ORIGINAL') : !st.sinCuenta) f.push(activos(st).length ? 'confirmar o cambiar el código de activo' : 'elegir código de activo o marcar "sin código"');
   if (st.nuevo && !st.fotos.PROVISIONAL && !st.sticker.escaneado) f.push('foto del rótulo provisional');
   return f;
 }
@@ -102,7 +112,7 @@ function vinculadas() {
 }
 function semaforo(st, b, c) {
   if (!c) return 'gris';
-  const serie = norm(st.placa.serie || b.serie), cs = norm(c.serie);
+  const serie = serieUtil(st.placa.serie) || serieUtil(b.serie), cs = serieUtil(c.serie);
   if (serie && cs) return (serie === cs || (serie.length >= 4 && cs.length >= 4 && (serie.includes(cs) || cs.includes(serie)))) ? 'verde' : 'rojo';
   const mk = norm(st.placa.marca || b.marca), cm = norm(c.marca || c.fabricante), md = norm(st.placa.modelo || b.modelo), cmd = norm(c.modelo);
   const okM = mk && cm && (mk.includes(cm) || cm.includes(mk)), okMd = md && cmd && (md.includes(cmd) || cmd.includes(md));
@@ -213,6 +223,7 @@ function vInicio() {
   <div class="card"><h3>1. Cargar el paquete de la planta</h3>
     <p class="muted">Archivo <b>Paquete_Cortyvis_P1.json</b> o <b>P2.json</b>. Cárguelo con Wi-Fi; después la app funciona sin internet.</p>
     ${S.pkg ? `<div class="alert info">Paquete cargado: Planta ${esc(S.pkg.meta.planta.slice(1))} · ${S.pkg.meta.maquinas} máquinas · ${S.pkg.meta.cuentas} cuentas · generado ${esc(S.pkg.meta.generado)}</div>` : ''}
+    ${S.pkg && (S.pkg.meta.version || 1) < 2 ? '<div class="alert bad">Este paquete es de la versión anterior (sin enlace sugerido). Cargue el paquete nuevo.</div>' : ''}
     <button class="btn ${S.pkg ? 'sec' : ''} block" id="bPkg" style="margin-top:10px">${S.pkg ? 'Cargar otro paquete' : 'Elegir archivo del paquete'}</button>
   </div>
   <div class="card"><h3>2. Nombre del verificador</h3>
@@ -286,7 +297,7 @@ function vSecciones() {
   $('#q').oninput = () => {
     const q = norm($('#q').value); const r = $('#res');
     if (q.length < 2) { r.innerHTML = ''; return; }
-    const hits = todas.filter(b => [b.id, b.codOrig, b.serie, b.desc, b.codContOrig, b.marca].some(x => norm(x).includes(q))).slice(0, 25);
+    const hits = todas.filter(b => [b.id, b.codOrig, b.serie, b.desc, b.codContOrig, b.sug && b.sug.cod, b.marca].some(x => norm(x).includes(q))).slice(0, 25);
     r.innerHTML = hits.map(itemMaq).join('') || '<p class="muted">Sin resultados</p>'; ligarItems(r);
   };
 }
@@ -342,7 +353,8 @@ async function vFicha(p) {
     const c = S.cuentas.get(v.cod); const sem = semaforo(st, b, c); const al = v.estado === 'REEMPLAZADO' ? [] : alertasCuenta(c, st, v, vinc);
     const fila = (lbl, a, bb) => { const na = norm(a), nb = norm(bb); const cls = na && nb ? (na === nb || na.includes(nb) || nb.includes(na) ? 'eq' : 'diff') : ''; return `<tr><td>${lbl}</td><td class="${cls}">${esc(a) || '—'}</td><td class="${cls}">${esc(bb) || '—'}</td></tr>`; };
     return `<div class="card" style="${v.estado === 'REEMPLAZADO' ? 'opacity:.55' : ''}">
-      <div class="row"><div class="grow"><span class="sem ${sem}"></span><b>${esc(v.cod)}</b> <span class="tag">${ROLES[v.rol] || v.rol}${v.unidad ? ' ' + esc(v.unidad) : ''}</span></div><span class="chip">${VEST[v.estado]}</span></div>
+      <div class="row"><div class="grow"><span class="sem ${sem}"></span><b>${esc(v.cod)}</b> <span class="tag">${ROLES[v.rol] || v.rol}${v.unidad ? ' ' + esc(v.unidad) : ''}</span> <span class="tag">${esc(ORIGEN[v.origen] || v.origen || '')}</span></div><span class="chip">${VEST[v.estado]}</span></div>
+      ${v.origen === 'SUGERIDO' && v.conf ? `<div style="margin-top:6px"><span class="chip ${CONF_COL[v.conf] || ''}">Confianza ${esc(v.conf)}</span> <span class="muted">${esc(b.sug && b.sug.mot || '')}</span></div>` : ''}
       <div class="muted" style="margin:4px 0 6px">${c ? esc(c.nombre) + ' · Grupo ' + esc(c.grupo) + ' · ' + esc(c.estadoLibros) + ' · Libros ' + money(c.libros) : 'Cuenta no encontrada'}</div>
       ${c && v.estado !== 'REEMPLAZADO' ? `<table class="cmp"><tr><th></th><th>Planta (placa / levantamiento)</th><th>Cortyvis</th></tr>
         ${fila('Serie', st.placa.serie || b.serie, c.serie)}${fila('Marca', st.placa.marca || b.marca, c.marca || c.fabricante)}${fila('Modelo', st.placa.modelo || b.modelo, c.modelo)}
@@ -350,9 +362,10 @@ async function vFicha(p) {
       ${al.map(([k, t]) => `<div class="alert ${k === 'warn' ? '' : k}">${t}</div>`).join('')}
       ${v.motivo ? `<div class="muted" style="margin-top:6px">Motivo: ${esc(v.motivo)}${v.reemplaza ? ' · reemplaza a ' + esc(v.reemplaza) : ''}</div>` : ''}
       ${v.estado === 'REEMPLAZADO' ? '' : `<div class="row" style="margin-top:8px">
-        ${v.estado === 'ORIGINAL' ? `<button class="btn small" data-a="vconf" data-i="${i}">Confirmar</button>` : ''}
-        ${['ORIGINAL', 'CONFIRMADO', 'APROBADO'].includes(v.estado) ? `<button class="btn sec small" data-a="vcamb" data-i="${i}">Cambiar cuenta</button>` : ''}
-        ${v.estado === 'PROPUESTO' ? `<button class="btn sec small" data-a="vquitar" data-i="${i}">Deshacer</button>` : ''}</div>`}
+        ${v.estado === 'ORIGINAL' ? `<button class="btn small" data-a="vconf" data-i="${i}" ${bloqueado(st, v) ? 'disabled' : ''}>Confirmar</button>` : ''}
+        ${['ORIGINAL', 'CONFIRMADO', 'APROBADO'].includes(v.estado) ? `<button class="btn sec small" data-a="vcamb" data-i="${i}">Buscar otro código</button>` : ''}
+        ${v.estado === 'PROPUESTO' || v.estado === 'CONFIRMADO' ?`<button class="btn sec small" data-a="vquitar" data-i="${i}">Deshacer</button>` : ''}</div>
+        ${v.estado === 'ORIGINAL' && bloqueado(st, v) ? '<div class="muted" style="margin-top:6px">Para confirmar: escriba la serie de la placa y tome su foto (o marque placa ilegible con motivo).</div>' : ''}`}
     </div>`;
   };
   const ph = (t, lbl, btn) => `<div class="ph"><div class="lbl">${lbl}</div>${fu[t] ? `<img src="${fu[t]}" data-zoom="${fu[t]}">` : ''}<button class="btn ${fu[t] ? 'sec' : ''} small block" data-a="foto" data-t="${t}">${fu[t] ? 'Repetir' : btn}</button></div>`;
@@ -364,6 +377,7 @@ async function vFicha(p) {
       <span>Código L´Arkad</span><span>${esc(b.codOrig) || '—'}</span><span>Descripción</span><span>${esc(b.desc) || '—'}</span>
       <span>Marca / modelo</span><span>${esc(b.marca)} ${esc(b.modelo)}</span><span>Año · País</span><span>${esc(b.anio) || '—'} · ${esc(b.pais) || '—'}</span>
       <span>Serie</span><span>${esc(b.serie) || '—'}</span><span>Estado (1.ª visita)</span><span>${esc(b.estado) || '—'}</span>
+      ${b.codContOrig ? `<span>Enlace 1.er levant.</span><span>${esc(b.codContOrig)} <span class="muted">(solo referencia)</span></span>` : ''}
       ${b.obsLevantamiento ? `<span>Obs.</span><span>${esc(b.obsLevantamiento)}</span>` : ''}</div></div>
 
   ${st.nuevo ? `<div class="card"><h3>Datos de la máquina nueva</h3><div class="grid2">
@@ -392,11 +406,14 @@ async function vFicha(p) {
     <div class="seg"><button data-a="ubic" data-v="1" class="${st.ubicacionOk === true ? 'on' : ''}">Correcta (${esc(b.seccion)})</button><button data-a="ubic" data-v="0" class="${st.ubicacionOk === false ? 'on' : ''}">Está en otro lugar</button></div>
     ${st.ubicacionOk === false ? `<input type="text" data-k="ubicacionNueva" placeholder="¿Dónde está?" value="${esc(st.ubicacionNueva)}" style="margin-top:6px">` : ''}</div>
 
-  <div class="card"><h3>5. Cuenta contable</h3>
-    ${vis.length ? '' : `<label class="row" style="font-size:14px"><input type="checkbox" data-c="sinCuenta" ${st.sinCuenta ? 'checked' : ''}> Confirmo que no tiene cuenta contable (sobrante)</label>`}
+  <div class="card"><h3>5. Código de activo (contabilidad)</h3>
+    ${b.sug && !b.sug.cod ? `<div class="alert ${b.sug.conf === 'SIN SUGERENCIA' ? 'bad' : ''}">${b.sug.conf === 'SIN SUGERENCIA' ? 'Sin sugerencia: ninguna cuenta de Cortyvis se parece. Registre bien los datos de la placa; se revisa en escritorio.' : 'Sin cuenta libre: las cuentas parecidas ya se sugirieron para otras máquinas. Revise las opciones o registre los datos de la placa.'}</div>` : ''}
+    ${bloqueSerie(st)}
+    ${vis.length ? '' : `<label class="row" style="font-size:14px;margin-top:8px"><input type="checkbox" data-c="sinCuenta" ${st.sinCuenta ? 'checked' : ''}> Confirmo que no tiene código de activo (sobrante)</label>`}
   </div>
   ${vis.map(v => tarjetaV(v, st.vinculos.indexOf(v))).join('')}
-  <div class="row" style="margin-bottom:10px"><button class="btn sec grow" data-a="vadd">+ Agregar otra cuenta</button></div>
+  ${opcionesHtml(st, b)}
+  <div class="row" style="margin-bottom:10px"><button class="btn sec grow" data-a="vadd">+ Agregar otro código</button></div>
   <div class="card"><h3>6. Otros datos</h3>
     ${inp('moduloDe', 'Es módulo de (código de la máquina principal)', st.moduloDe)}
     ${inp('codNuevo', 'Código nuevo (solo si se rehace la codificación)', st.codNuevo)}
@@ -413,6 +430,46 @@ async function vFicha(p) {
   <div class="card"><h3>Observaciones</h3><textarea data-k="obs" placeholder="Notas de la verificación">${esc(st.obs)}</textarea></div>
   ${st.actualizado ? `<p class="muted" style="text-align:center">Última modificación: ${esc(fmtFecha(st.actualizado))} · ${esc(st.verificador)}</p>` : ''}`;
   ligarFicha(id);
+}
+/* Confirmar un código sugerido de confianza MEDIA o BAJA exige antes la serie y la foto de la placa */
+function bloqueado(st, v) { return v.origen === 'SUGERIDO' && v.conf !== 'ALTA' && !placaLista(st); }
+const principal = st => st.vinculos.find(v => v.rol === 'PRINCIPAL' && ['ORIGINAL', 'CONFIRMADO', 'APROBADO', 'PROPUESTO'].includes(v.estado));
+function bloqueSerie(st) {
+  const s = serieUtil(st.placa.serie);
+  if (!s) return '<p class="muted" style="margin:0">Al escribir la serie de la placa (sección 2), la app la busca en la contabilidad de Cortyvis.</p>';
+  const hits = cuentasPorSerie(st.placa.serie), act = activos(st).map(v => v.cod);
+  if (!hits.length) return `<div class="alert">La serie <b>${esc(st.placa.serie)}</b> no aparece en la contabilidad de Cortyvis.</div>`;
+  if (hits.some(c => act.includes(c.cod))) return `<div class="alert info">La serie de la placa confirma el código <b>${esc(hits.find(c => act.includes(c.cod)).cod)}</b>.</div>`;
+  return `<div class="alert">La serie <b>${esc(st.placa.serie)}</b> aparece en otro código:</div>` + hits.slice(0, 4).map(c =>
+    `<div class="row" style="margin-top:6px"><div class="grow"><b>${esc(c.cod)}</b> <span class="tag">${esc(c.estadoLibros)}</span><div class="muted">${esc(c.nombre)}${c.serie ? ' · S/N ' + esc(c.serie) : ''}</div></div><button class="btn small" data-a="vserie" data-cod="${esc(c.cod)}">Usar este código</button></div>`).join('');
+}
+function opcionesHtml(st, b) {
+  if (!b.sug) return '';
+  const act = activos(st).map(v => v.cod);
+  const ops = [...(b.sug.eq || []).map(cod => ({ cod, tipo: 'Equivalente' })), ...(b.sug.alts || []).map(a => ({ cod: a.cod, tipo: a.pts + ' pts' }))]
+    .filter(o => !act.includes(o.cod) && S.cuentas.has(o.cod));
+  if (!ops.length) return '';
+  const vinc = vinculadas();
+  const lista = ops.map(o => { const c = S.cuentas.get(o.cod); const otras = [...(vinc.get(o.cod) || [])].filter(x => x !== st.id);
+    return `<div class="row" style="border-top:1px solid var(--lin);padding:8px 0"><div class="grow"><b>${esc(c.cod)}</b> <span class="tag">${esc(o.tipo)}</span> <span class="tag">${esc(c.estadoLibros)}</span>
+      <div class="muted">${esc(c.nombre)}${c.serie ? ' · S/N ' + esc(c.serie) : ''}${c.modelo ? ' · ' + esc(c.modelo) : ''}${otras.length ? ' · sugerida para ' + otras.map(esc).join(', ') : ''}</div></div>
+      <button class="btn sec small" data-a="velegir" data-cod="${esc(c.cod)}">Elegir</button></div>`; }).join('');
+  const abierto = !(b.sug.conf === 'ALTA' && act.length);
+  return `<div class="card"><details ${abierto ? 'open' : ''}><summary><b style="color:var(--esm)">Otras opciones sugeridas (${ops.length})</b></summary>
+    <p class="muted" style="margin:6px 0">Equivalente = mismo puntaje que la sugerida: distinga con la serie o el modelo de la placa.</p>${lista}</details></div>`;
+}
+async function usarCodigo(id, cod, origen) {
+  const st = getSt(id); const c = S.cuentas.get(cod); if (!c) return;
+  if (origen === 'ELEGIDO_LISTA' && !st.fotos.PLACA && !(st.placa.ilegible && st.placa.motivoIlegible.trim())) { alerta('Primero la foto de la placa', 'Tome la foto de la placa antes de elegir otro código; es la evidencia del cambio.'); return; }
+  const otras = [...(vinculadas().get(cod) || [])].filter(x => x !== id);
+  if (otras.length && !await confirmar('Código ya sugerido para otra máquina', `<b>${esc(cod)}</b> está asignado a ${otras.map(esc).join(', ')}. Si lo usa aquí, esa máquina quedará con alerta y habrá que revisarla.`, 'Usar igual')) return;
+  const ant = principal(st);
+  if (ant) { ant.estado = 'REEMPLAZADO'; ant.ts = now(); }
+  const apr = requiereAprob(c);
+  const mot = (origen === 'SERIE_PLACA' ? 'La serie de la placa coincide con este código' : 'Elegido de las opciones sugeridas') + (apr ? ' · requiere aprobación (vendido, fuera del universo o sin Módulo)' : '');
+  st.vinculos.push({ cod, rol: 'PRINCIPAL', unidad: '', estado: apr ? 'PROPUESTO' : 'CONFIRMADO', origen, motivo: mot, reemplaza: ant ? ant.cod : '', ts: now() });
+  if (st.existe == null) st.existe = true; st.sinCuenta = false;
+  await guardar(st, 'CODIGO_' + origen, (ant ? ant.cod + ' → ' : '') + cod); render();
 }
 function setPath(o, path, val) { const ks = path.split('.'); let x = o; while (ks.length > 1) x = x[ks.shift()]; x[ks[0]] = val; }
 function ligarFicha(id) {
@@ -432,14 +489,15 @@ async function accion(id, a, d) {
   if (a === 'foto') { if (st.existe == null) { st.existe = true; await guardar(st); } return tomarFoto(id, d.t); }
   if (a === 'vconf') {
     const v = st.vinculos[+d.i]; const c = S.cuentas.get(v.cod);
+    if (bloqueado(st, v)) { alerta('Falta la placa', 'Para confirmar un código de confianza ' + esc(v.conf) + ', escriba la serie de la placa y tome su foto (o marque placa ilegible con motivo).'); return; }
     if (requiereAprob(c)) { const m = await pedirMotivo('Confirmar cuenta ' + v.cod, '<div class="alert">Esta cuenta requiere aprobación del coordinador (vendida, fuera del universo o sin Módulo).</div>'); if (!m) return; v.estado = 'PROPUESTO'; v.motivo = m; }
     else v.estado = 'CONFIRMADO';
     v.ts = now(); await guardar(st, 'CUENTA_' + v.estado, v.cod); return render();
   }
   if (a === 'vcamb') {
-    if (!st.fotos.PLACA && !(st.placa.ilegible && st.placa.motivoIlegible)) { alerta('Primero la foto de la placa', 'Para cambiar la cuenta contable, tome antes la foto de la placa como evidencia.'); return; }
+    if (!st.fotos.PLACA && !(st.placa.ilegible && st.placa.motivoIlegible)) { alerta('Primero la foto de la placa', 'Para cambiar el código de activo, tome antes la foto de la placa como evidencia.'); return; }
     const v = st.vinculos[+d.i];
-    const c = await buscarCuenta('Nueva cuenta para ' + id, v.cod); if (!c) return;
+    const c = await buscarCuenta('Nuevo código de activo para ' + id, v.cod); if (!c) return;
     const m = await pedirMotivo('Cambiar ' + v.cod + ' → ' + c.cod); if (!m) return;
     v.estado = 'REEMPLAZADO'; v.ts = now();
     st.vinculos.push({ cod: c.cod, rol: v.rol, unidad: v.unidad, estado: 'PROPUESTO', origen: 'REASIGNADO', motivo: m, reemplaza: v.cod, ts: now() });
@@ -447,13 +505,15 @@ async function accion(id, a, d) {
   }
   if (a === 'vquitar') {
     const v = st.vinculos[+d.i];
-    if (v.origen === 'LEVANTAMIENTO') { v.estado = 'ORIGINAL'; v.motivo = ''; }
+    if (v.origen === 'LEVANTAMIENTO' || v.origen === 'SUGERIDO') { v.estado = 'ORIGINAL'; v.motivo = ''; }
     else { st.vinculos.splice(+d.i, 1); if (v.reemplaza) { const o = st.vinculos.find(x => x.cod === v.reemplaza && x.estado === 'REEMPLAZADO'); if (o) o.estado = 'ORIGINAL'; } }
     await guardar(st, 'CUENTA_DESHACER', v.cod); return render();
   }
+  if (a === 'velegir') return usarCodigo(id, d.cod, 'ELEGIDO_LISTA');
+  if (a === 'vserie') return usarCodigo(id, d.cod, 'SERIE_PLACA');
   if (a === 'vadd') {
     const rol = await elegirRol(); if (!rol) return;
-    const c = await buscarCuenta('Agregar cuenta (' + ROLES[rol] + ')'); if (!c) return;
+    const c = await buscarCuenta('Agregar código de activo (' + ROLES[rol] + ')'); if (!c) return;
     const m = await pedirMotivo('Agregar ' + c.cod); if (!m) return;
     let unidad = '';
     if (rol === 'UNIDAD') { let n = 0; for (const s of S.st.values()) s.vinculos.forEach(v => { if (v.cod === c.cod && v.rol === 'UNIDAD' && v.estado !== 'RECHAZADO') n = Math.max(n, parseInt((v.unidad || 'U0').slice(1), 10)); }); unidad = 'U' + String(n + 1).padStart(2, '0'); }
@@ -548,12 +608,12 @@ function vContabilidad() {
   const q = norm(f.q); if (q) l = l.filter(c => [c.cod, c.nombre, c.marca, c.serie, c.modelo].some(x => norm(x).includes(q)));
   l.sort((a, b) => (b.libros || 0) - (a.libros || 0));
   $('#app').innerHTML = `
-  <div class="card"><p class="muted" style="margin-top:0">Cuentas contables que todavía no tienen máquina vinculada. Si encuentra una en planta, regístrela como máquina nueva.</p>
+  <div class="card"><p class="muted" style="margin-top:0">Códigos de activo de Cortyvis que no están sugeridos ni vinculados a ninguna máquina. Si encuentra uno en planta, regístrelo como máquina nueva.</p>
     <input type="search" id="q" placeholder="Código, nombre, marca o serie" value="${esc(f.q)}">
     <label class="f">Ubicación / centro de costo</label><select id="u"><option value="">Todas</option>${ubics.map(u => `<option ${u === f.ubic ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select>
     <label class="row" style="font-size:14px;margin-top:8px"><input type="checkbox" id="o" ${f.otros ? 'checked' : ''}> Incluir otros grupos</label>
     <label class="row" style="font-size:14px;margin-top:4px"><input type="checkbox" id="v" ${f.vendidas ? 'checked' : ''}> Incluir vendidas según libros</label></div>
-  <p class="muted">${l.length} cuentas sin máquina vinculada (ordenadas por valor en libros).</p>
+  <p class="muted">${l.length} códigos sin máquina (ordenados por valor en libros).</p>
   <div class="card list" id="lst">${l.slice(0, 80).map(c => `<div class="it" data-c="${esc(c.cod)}"><div class="grow"><div><b>${esc(c.cod)}</b> <span class="tag">${esc(c.estadoLibros)}</span> <span class="tag">${money(c.libros)}</span></div><div>${esc(c.nombre)}</div><div class="muted">${esc(c.marca)} ${c.serie ? '· S/N ' + esc(c.serie) : ''} · ${esc(c.ubicacion || c.cc)}${c.cantidad > 1 ? ' · ' + c.cantidad + ' unidades en libros' : ''}</div></div></div>`).join('') || '<p class="muted">Nada que mostrar.</p>'}</div>`;
   const up = () => { S.contab.q = $('#q').value; S.contab.ubic = $('#u').value; S.contab.otros = $('#o').checked; S.contab.vendidas = $('#v').checked; render(); };
   $('#q').onchange = up; $('#u').onchange = up; $('#o').onchange = up; $('#v').onchange = up;
@@ -649,12 +709,14 @@ function filasExport() {
       CodigoLArkadOriginal: b.codOrig, CodigoNuevo: s.codNuevo, Descripcion: b.desc, Marca_Lev: b.marca, Modelo_Lev: b.modelo, Anio_Lev: b.anio, Serie_Lev: b.serie, Pais_Lev: b.pais, Estado_Lev: b.estado,
       Serie_Placa: s.placa.serie, Marca_Placa: s.placa.marca, Modelo_Placa: s.placa.modelo, Anio_Placa: s.placa.anio, PlacaIlegible: s.placa.ilegible ? 'SI: ' + s.placa.motivoIlegible : '',
       EstadoFisico: s.estadoFisico, Ubicacion: s.ubicacionOk === true ? 'CORRECTA' : s.ubicacionOk === false ? 'OTRA: ' + s.ubicacionNueva : '', ModuloDe: s.moduloDe, SinCuenta: s.sinCuenta ? 'SI' : '',
-      CuentasActivas: activos(s).map(v => v.cod + ' (' + VEST[v.estado] + ')').join('; '), RequiereTecnico: s.tecnico.req ? 'SI' : '', MotivoTecnico: s.tecnico.motivo,
+      CodigosActivo: activos(s).map(v => v.cod + ' (' + VEST[v.estado] + ')').join('; '),
+      Sugerido_Codigo: b.sug ? b.sug.cod : '', Sugerido_Confianza: b.sug ? b.sug.conf : '', Sugerido_Motivos: b.sug ? b.sug.mot : '', Enlace_1erLevantamiento: b.codContOrig || '',
+      SerieEnContabilidad: serieUtil(s.placa.serie) ? cuentasPorSerie(s.placa.serie).map(c => c.cod).join('; ') : '', RequiereTecnico: s.tecnico.req ? 'SI' : '', MotivoTecnico: s.tecnico.motivo,
       Foto_Placa: s.fotos.PLACA ? b.id + '_PLACA.jpg' : '', Foto_Modelo: s.fotos.MODELO ? b.id + '_MODELO.jpg' : (s.modeloFoto === 'ACTUAL' ? 'FOTO LEVANTAMIENTO ' + b.codOrig : ''),
       Foto_Sticker: s.fotos.STICKER ? b.id + '_STICKER.jpg' : '', Foto_Provisional: s.fotos.PROVISIONAL ? b.id + '_PROVISIONAL.jpg' : '', StickerVerificado: s.sticker.escaneado ? s.sticker.ts : '',
       Observaciones: s.obs, Verificador: s.verificador, Actualizado: s.actualizado });
     s.vinculos.forEach(v => { const c = S.cuentas.get(v.cod) || {};
-      vins.push({ Codigo: b.id, CuentaContable: v.cod, Rol: ROLES[v.rol] || v.rol, Unidad: v.unidad, EstadoVinculo: VEST[v.estado], Origen: v.origen, Reemplaza: v.reemplaza, Motivo: v.motivo,
+      vins.push({ Codigo: b.id, CodigoActivo: v.cod, Rol: ROLES[v.rol] || v.rol, Unidad: v.unidad, EstadoVinculo: VEST[v.estado], Origen: ORIGEN[v.origen] || v.origen, Confianza: v.conf || '', Reemplaza: v.reemplaza, Motivo: v.motivo,
         NombreCuenta: c.nombre || '', Grupo: c.grupo || '', EstadoLibros: c.estadoLibros || '', Costo: c.costo || '', ValorLibros: c.libros || '', CantidadLibros: c.cantidad || '',
         Semaforo: semaforo(s, b, S.cuentas.get(v.cod)).toUpperCase(), Alertas: (v.estado === 'REEMPLAZADO' ? [] : alertasCuenta(S.cuentas.get(v.cod), s, v, vinc)).map(x => x[1].replace(/<[^>]+>/g, '')).join(' | '), Fecha: v.ts, Aprobacion: v.tsAprob || '' }); });
     if (s.tecnico.req) tec.push({ Codigo: b.id, Seccion: b.seccion, Descripcion: b.desc, Motivo: s.tecnico.motivo, Verificador: s.verificador });
@@ -725,6 +787,11 @@ async function init() {
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => tabRoot(b.dataset.t));
   S.stack = [{ name: S.pkg && S.set.verificador ? 'secciones' : 'inicio', params: {} }];
   render();
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    // Si llega una versión nueva de la app, recargar una vez para usarla
+    const habia = !!navigator.serviceWorker.controller; let recargado = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (habia && !recargado) { recargado = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
+  }
 }
 init();

@@ -1,5 +1,5 @@
 // Service worker: guarda la app y sus librerías para usarla sin internet.
-const CACHE = 'cortyvis-activos-v1.0.0';
+const CACHE = 'cortyvis-activos-v1.1.0';
 const ARCHIVOS = [
   './', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png',
   'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
