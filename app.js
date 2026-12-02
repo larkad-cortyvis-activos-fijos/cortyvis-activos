@@ -1,7 +1,12 @@
 'use strict';
 /* Verificación de activos fijos · L'Arkad · Cortyvis 2026
    App web sin conexión. Los datos del cliente se cargan desde un paquete local y se guardan solo en este teléfono. */
-const APP_VER = '1.1.0';
+const APP_VER = '1.2.0';
+/* Licencias: código firmado por el titular (L´Arkad). Si un cliente compra la app, se cambia el titular, el correo y la clave pública. */
+const LIC = { titular: 'L´Arkad', correo: 'larkad.369@gmail.com',
+  pub: { kty: 'EC', crv: 'P-256', x: 'oIxmm9Gg6r79grGX0o0XbNskNR2teHznib1Yqb-ZR1E', y: 'pMTz2SEyL9g9QV6_5tA2tybGk8xXreHUeUPygKRmhec', ext: true },
+  graciaHasta: '2026-12-09' /* teléfonos de campo que ya trabajaban sin licencia */ };
+const ROL_TXT = { CAMPO: 'Campo (registra)', CONSULTA: 'Consulta (solo lectura)' };
 const $ = s => document.querySelector(s);
 const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
@@ -9,8 +14,8 @@ const now = () => new Date().toISOString();
 const fmtFecha = iso => { if (!iso) return ''; const d = new Date(iso); return d.toLocaleDateString('es-EC') + ' ' + d.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' }); };
 const money = n => (n === '' || n == null || isNaN(+n)) ? '—' : 'USD ' + (+n).toLocaleString('es-EC', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-const ESTADOS = { PENDIENTE: 'Pendiente', EN_PROCESO: 'En proceso', CORROBORADA: 'Corroborada', ETIQUETADA_PEND: 'Etiquetada · pend. aprobación', CERRADA: 'Cerrada', NO_ENCONTRADA: 'No encontrada' };
-const VEST = { ORIGINAL: 'Por confirmar', CONFIRMADO: 'Confirmado', PROPUESTO: 'Propuesto', APROBADO: 'Aprobado', RECHAZADO: 'Rechazado', REEMPLAZADO: 'Reemplazado' };
+const ESTADOS = { PENDIENTE: 'Pendiente', EN_PROCESO: 'En proceso', CORROBORADA: 'Corroborada', ETIQUETADA_PEND: 'Etiquetada · pend. aprobación', POR_CONCILIAR: 'Por conciliar', CERRADA: 'Cerrada', NO_ENCONTRADA: 'No encontrada' };
+const VEST = { ORIGINAL: 'Por confirmar', CONFIRMADO: 'Confirmado', PROPUESTO: 'Candidato (conciliación)', APROBADO: 'Aprobado', RECHAZADO: 'Rechazado', REEMPLAZADO: 'Reemplazado' };
 const ROLES = { PRINCIPAL: 'Principal', MEJORA: 'Mejora', ACCESORIO: 'Accesorio', UNIDAD: 'Unidad de cuenta agrupada', MODULO: 'Módulo' };
 const MOTIVOS = ['La serie de la placa coincide con esta cuenta', 'Por descripción, marca y modelo', 'Por ubicación / centro de costo', 'Informado por técnico de Cortyvis', 'Máquina encontrada en planta (no estaba vinculada)', 'Otro (detallar)'];
 const EST_FIS = ['ACTIVO', 'INACTIVO', 'CHATARRA', 'DESARMADA'];
@@ -51,7 +56,7 @@ const DB = {
 };
 
 /* ---------------- Estado global ---------------- */
-const S = { set: {}, pkg: null, cuentas: new Map(), maqPkg: new Map(), st: new Map(), stack: [], coordHasta: 0, urls: new Map(), filtroSec: 'TODAS', contab: { q: '', otros: false, vendidas: false, ubic: '' } };
+const S = { rol: null, lic: null, dev: '', gracia: false, set: {}, pkg: null, cuentas: new Map(), maqPkg: new Map(), st: new Map(), stack: [], coordHasta: 0, urls: new Map(), filtroSec: 'TODAS', contab: { q: '', otros: false, vendidas: false, ubic: '' } };
 
 async function saveSet() { await DB.put('kv', S.set, 'settings'); }
 async function log(id, accion, detalle) { await DB.put('log', { ts: now(), verificador: S.set.verificador || '', planta: S.set.planta || '', id, accion, detalle: detalle || '' }); }
@@ -77,7 +82,7 @@ function defState(b) {
   return { id: b.id, planta: b.planta, seccion: b.seccion, nuevo: false, base: null, existe: null, placa: { serie: '', marca: '', modelo: '', anio: '', ilegible: false, motivoIlegible: '' },
     modeloFoto: null, estadoFisico: '', ubicacionOk: null, ubicacionNueva: '', obs: '', tecnico: { req: false, motivo: '' },
     vinculos: b.sug && b.sug.cod ? [{ cod: b.sug.cod, rol: 'PRINCIPAL', unidad: '', estado: 'ORIGINAL', origen: 'SUGERIDO', conf: b.sug.conf, motivo: '', reemplaza: '', ts: '' }] : [],
-    sinCuenta: false, moduloDe: '', codNuevo: '', sticker: { escaneado: false, ts: '' }, fotos: {}, verificador: '', actualizado: '', touched: false };
+    sinCuenta: false, conciliar: null, moduloDe: '', codNuevo: '', sticker: { escaneado: false, ts: '' }, fotos: {}, verificador: '', actualizado: '', touched: false };
 }
 function getSt(id) { let st = S.st.get(id); if (!st) { const b = base(id); if (!b) return null; st = defState(b); } return st; }
 async function guardar(st, accion, detalle) {
@@ -90,7 +95,7 @@ const activos = st => st.vinculos.filter(v => v.estado !== 'REEMPLAZADO' && v.es
 function estadoDe(st) {
   if (!st || !st.touched) return 'PENDIENTE';
   if (st.existe === false) return 'NO_ENCONTRADA';
-  return faltantes(st).length ? 'EN_PROCESO' : (st.sticker.escaneado && st.fotos.STICKER ? ((st.vinculos.some(v => v.estado === 'PROPUESTO') || st.tecnico.req) ? 'ETIQUETADA_PEND' : 'CERRADA') : 'CORROBORADA');
+  return faltantes(st).length ? 'EN_PROCESO' : (st.sticker.escaneado && st.fotos.STICKER ? ((st.conciliar || st.vinculos.some(v => v.estado === 'PROPUESTO') || st.tecnico.req) ? 'POR_CONCILIAR' : 'CERRADA') : 'CORROBORADA');
 }
 function faltantes(st) {
   const f = [];
@@ -98,7 +103,7 @@ function faltantes(st) {
   if (!(st.fotos.PLACA || (st.placa.ilegible && st.placa.motivoIlegible.trim()))) f.push('foto de la placa (o motivo de placa ilegible)');
   if (st.nuevo ? !st.fotos.MODELO : !(st.modeloFoto === 'ACTUAL' || (st.modeloFoto === 'NUEVA' && st.fotos.MODELO))) f.push('foto del modelo');
   if (!st.estadoFisico) f.push('estado físico');
-  if (activos(st).length ? st.vinculos.some(v => v.estado === 'ORIGINAL') : !st.sinCuenta) f.push(activos(st).length ? 'confirmar o cambiar el código de activo' : 'elegir código de activo o marcar "sin código"');
+  if (!st.conciliar && (activos(st).length ? st.vinculos.some(v => v.estado === 'ORIGINAL') : !st.sinCuenta)) f.push(activos(st).length ? 'confirmar o cambiar el código de activo' : 'elegir código de activo o marcar "sin código"');
   if (st.nuevo && !st.fotos.PROVISIONAL && !st.sticker.escaneado) f.push('foto del rótulo provisional');
   return f;
 }
@@ -204,15 +209,108 @@ function back() { if (S.stack.length > 1) { S.stack.pop(); render(); } }
 function tabRoot(name) { S.stack = [{ name, params: {} }]; render(); window.scrollTo(0, 0); }
 
 /* ---------------- Render ---------------- */
+const TABS = { CAMPO: ['secciones', 'contabilidad', 'coordinador', 'exportar'], CONSULTA: ['tablero', 'secciones', 'contabilidad'], VENCIDA: ['exportar'] };
+const esRO = () => S.rol === 'CONSULTA';
 async function render() {
-  const listo = S.pkg && S.set.verificador;
-  if (!listo) S.stack = [{ name: 'inicio', params: {} }];
-  const v = S.stack[S.stack.length - 1];
-  $('#tabs').classList.toggle('hide', !listo);
-  $('#fab').classList.toggle('hide', !listo || !['secciones', 'seccion', 'ficha'].includes(v.name));
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === S.stack[0].name));
-  const views = { inicio: vInicio, ajustes: vAjustes, secciones: vSecciones, seccion: vSeccion, ficha: vFicha, contabilidad: vContabilidad, coordinador: vCoordinador, exportar: vExportar };
+  document.body.classList.toggle('ro', esRO());
+  document.body.classList.toggle('pc', window.innerWidth >= 1000);
+  const libres = ['licencia', 'consultaqr'];
+  let v = S.stack[S.stack.length - 1] || { name: 'licencia', params: {} };
+  if (!S.rol) { if (!libres.includes(v.name)) S.stack = [{ name: 'licencia', params: {} }]; }
+  else if (S.rol === 'VENCIDA') { if (![...libres, 'exportar'].includes(v.name)) S.stack = [{ name: 'licencia', params: {} }]; }
+  else {
+    const listo = S.pkg && S.set.verificador;
+    if (!listo && !['inicio', 'licencia', 'ajustes'].includes(v.name)) S.stack = [{ name: 'inicio', params: {} }];
+  }
+  v = S.stack[S.stack.length - 1];
+  const tabs = S.rol && (S.rol === 'VENCIDA' || (S.pkg && S.set.verificador)) ? TABS[S.rol] : [];
+  $('#tabs').classList.toggle('hide', !tabs.length || libres.includes(v.name) || v.name === 'inicio');
+  document.querySelectorAll('#tabs button').forEach(b => { b.classList.toggle('hide', !tabs.includes(b.dataset.t)); b.classList.toggle('on', b.dataset.t === S.stack[0].name); });
+  $('#fab').classList.toggle('hide', !tabs.length || !['secciones', 'seccion', 'ficha', 'tablero'].includes(v.name));
+  const views = { inicio: vInicio, ajustes: vAjustes, secciones: vSecciones, seccion: vSeccion, ficha: vFicha, contabilidad: vContabilidad, coordinador: vCoordinador, exportar: vExportar,
+    tablero: vTablero, licencia: vLicencia, consultaqr: vConsultaQR };
   await views[v.name](v.params);
+}
+
+/* ---------------- Licencia ---------------- */
+const b64uDec = s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); };
+async function idDispositivo() {
+  let id = await DB.get('kv', 'dispositivo');
+  if (!id) { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', r = crypto.getRandomValues(new Uint8Array(12)); id = [...r].map(x => a[x % a.length]).join('').replace(/(.{4})(.{4})(.{4})/, '$1-$2-$3'); await DB.put('kv', id, 'dispositivo'); }
+  return id;
+}
+async function verificarLicencia(codigo) {
+  const [p, s] = String(codigo || '').trim().split('.'); if (!p || !s) throw new Error('El código está incompleto.');
+  const bytes = b64uDec(p); const key = await crypto.subtle.importKey('jwk', LIC.pub, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, b64uDec(s), bytes);
+  if (!ok) throw new Error('El código no es válido.');
+  const l = JSON.parse(new TextDecoder().decode(bytes));
+  if (l.d !== S.dev) throw new Error('El código es de otro dispositivo (' + l.d + '). Este dispositivo es ' + S.dev + '.');
+  l.vencida = new Date().toISOString().slice(0, 10) > l.x; return l;
+}
+async function aplicarLicencia() {
+  S.lic = null; S.rol = null; S.gracia = false;
+  const cod = await DB.get('kv', 'licencia');
+  if (cod) { try { S.lic = await verificarLicencia(cod); } catch (e) { S.lic = null; } }
+  const hoy = new Date().toISOString().slice(0, 10);
+  if (S.lic && !S.lic.vencida) S.rol = S.lic.r;
+  else if (S.lic && S.lic.vencida && S.lic.r === 'CAMPO') S.rol = 'VENCIDA';
+  else if (!S.lic && S.set.planta && S.st.size > 0 && S.set.verificador && hoy <= LIC.graciaHasta) { S.rol = 'CAMPO'; S.gracia = true; }
+  if (S.rol === 'CONSULTA' && !S.set.verificador && S.lic) { S.set.verificador = S.lic.n; await saveSet(); }
+}
+function vLicencia() {
+  setHeader('Licencia de uso', LIC.titular + ' · Verificación de activos');
+  const l = S.lic, dias = l ? Math.ceil((new Date(l.x + 'T23:59:59') - new Date()) / 86400000) : 0;
+  const asunto = encodeURIComponent('Solicitud de licencia · App de activos fijos');
+  $('#app').innerHTML = `
+  <div class="card"><h3>Este dispositivo</h3>
+    <div style="font-size:24px;font-weight:700;letter-spacing:2px;color:var(--esm);text-align:center;margin:6px 0">${esc(S.dev)}</div>
+    ${l ? `<div class="alert ${l.vencida ? 'bad' : 'info'}">Licencia ${esc(ROL_TXT[l.r] || l.r)} para <b>${esc(l.n)}</b> · ${l.vencida ? 'venció el ' + esc(l.x) : 'vigente hasta ' + esc(l.x) + ' (' + dias + ' días)'}</div>`
+      : S.gracia ? `<div class="alert">Período de gracia hasta ${esc(LIC.graciaHasta)}. Solicite su licencia.</div>` : '<p class="muted">Este dispositivo no tiene licencia.</p>'}
+    ${S.rol === 'VENCIDA' ? '<div class="alert">Su avance está guardado. Puede exportarlo mientras renueva la licencia.</div>' : ''}</div>
+  <div class="card"><h3>1. Solicitar o renovar la autorización</h3>
+    <p class="muted">Se envía por correo a ${esc(LIC.correo)}. La licencia dura 30 días y se renueva por un período igual.</p>
+    <input type="text" id="lNom" placeholder="Nombre y cargo (p. ej. Contadora general)" value="${esc(l ? l.n : S.set.verificador || '')}">
+    <a class="btn sec block" id="lMail" style="margin-top:8px;text-decoration:none" href="#">Solicitar por correo</a></div>
+  <div class="card"><h3>2. Ingresar el código recibido</h3>
+    <textarea id="lCod" placeholder="Pegue aquí el código de licencia" style="min-height:90px;font-size:13px"></textarea>
+    <button class="btn block" id="lAct" style="margin-top:8px">Activar</button></div>
+  ${S.rol && S.rol !== 'VENCIDA' ? '<button class="btn sec block" id="lVolver" style="margin-bottom:10px">Volver a la app</button>' : ''}
+  ${S.rol === 'VENCIDA' ? '<button class="btn sec block" id="lExp" style="margin-bottom:10px">Exportar mi avance</button>' : ''}
+  <button class="btn sec block" id="lQR">Consulta de código (sin licencia)</button>
+  <p class="muted" style="text-align:center">Versión ${APP_VER}</p>`;
+  $('#lMail').onclick = e => { e.preventDefault(); const n = $('#lNom').value.trim(); if (!n) { toast('Escriba su nombre y cargo'); return; }
+    const body = encodeURIComponent(`Solicito ${l ? 'la renovación de la' : 'una'} licencia de la app de activos fijos.\n\nNombre y cargo: ${n}\nID del dispositivo: ${S.dev}\nEquipo: ${navigator.userAgent.slice(0, 120)}\nFecha: ${new Date().toLocaleString('es-EC')}`);
+    location.href = `mailto:${LIC.correo}?subject=${asunto}&body=${body}`; };
+  $('#lAct').onclick = async () => {
+    try { const lic = await verificarLicencia($('#lCod').value); if (lic.vencida) throw new Error('Ese código ya venció (' + lic.x + ').');
+      await DB.put('kv', $('#lCod').value.trim(), 'licencia'); await aplicarLicencia(); await log('', 'LICENCIA', lic.r + ' ' + lic.n + ' hasta ' + lic.x);
+      alerta('Licencia activada', `${esc(ROL_TXT[lic.r] || lic.r)} para <b>${esc(lic.n)}</b>, vigente hasta ${esc(lic.x)}.`); S.stack = [{ name: S.pkg && S.set.verificador ? (S.rol === 'CONSULTA' ? 'tablero' : 'secciones') : 'inicio', params: {} }]; render();
+    } catch (e) { alerta('No se pudo activar', esc(e.message)); } };
+  if ($('#lVolver')) $('#lVolver').onclick = () => tabRoot(S.pkg && S.set.verificador ? (S.rol === 'CONSULTA' ? 'tablero' : 'secciones') : 'inicio');
+  if ($('#lExp')) $('#lExp').onclick = () => tabRoot('exportar');
+  $('#lQR').onclick = () => go('consultaqr');
+}
+/* Consulta gratuita: muestra solo el código de activo asignado a una máquina */
+function vConsultaQR(p) {
+  setHeader('Consulta de código', 'Sin licencia · solo lectura');
+  const buscar = code => { code = String(code || '').trim().toUpperCase(); S.qr = code; render(); };
+  const code = S.qr || ''; const b = code ? base(code) : null; const st = b ? S.st.get(code) : null;
+  let res = '';
+  if (code && !S.pkg) res = '<div class="alert">Primero cargue el paquete de la planta.</div>';
+  else if (code && !b) res = `<div class="alert">El código <b>${esc(code)}</b> no está en el paquete cargado.</div>`;
+  else if (b) {
+    const v = st ? activos(st).find(x => x.rol === 'PRINCIPAL') : null; const cod = v ? v.cod : (b.sug && b.sug.cod) || ''; const c = cod ? S.cuentas.get(cod) : null;
+    const est = st && estadoDe(st) === 'CERRADA' ? 'Conciliado' : 'Pendiente de conciliación';
+    res = `<div class="card"><div class="kv"><span>Máquina</span><span><b>${esc(b.id)}</b> · ${esc(b.desc)}</span><span>Sección</span><span>${esc(b.seccion)} ${esc(b.seccionNombre)}</span>
+      <span>Código de activo</span><span><b>${esc(cod) || '—'}</b></span><span>Nombre contable</span><span>${c ? esc(c.nombre) : '—'}</span><span>Estado</span><span>${est}</span></div></div>`;
+  }
+  $('#app').innerHTML = `<div class="card"><p class="muted" style="margin-top:0">Muestra el código de activo contable de una máquina. ${S.pkg ? 'Paquete: Planta ' + esc(S.pkg.meta.planta.slice(1)) : ''}</p>
+    <div class="row"><input type="text" id="qC" class="grow" placeholder="P1-S01-0001" value="${esc(code)}" autocapitalize="characters" style="flex:1"><button class="btn" id="qB">Buscar</button></div>
+    <div class="row" style="margin-top:8px"><button class="btn sec grow" id="qS">Escanear QR</button><button class="btn sec grow" id="qP">${S.pkg ? 'Cambiar paquete' : 'Cargar paquete'}</button></div></div>${res}
+    <button class="btn sec block" id="qV">← Volver</button>`;
+  $('#qB').onclick = () => buscar($('#qC').value); $('#qS').onclick = () => escanear(buscar);
+  $('#qP').onclick = async () => { await cargarPaquete(true); }; $('#qV').onclick = () => { S.qr = ''; S.stack = [{ name: S.rol ? 'inicio' : 'licencia', params: {} }]; render(); };
 }
 
 /* ----- Inicio / configuración ----- */
@@ -230,14 +328,17 @@ function vInicio() {
     <input type="text" id="iVer" placeholder="Ej.: Verificador 1 · Nombre" value="${esc(S.set.verificador || '')}">
     <button class="btn block" id="bVer" style="margin-top:10px" ${S.pkg ? '' : 'disabled'}>Empezar</button>
   </div>
-  <div class="card"><h3>Restaurar un avance</h3><p class="muted">Solo si cambió de teléfono o borró los datos: elija el ZIP de una exportación anterior.</p>
-    <button class="btn sec block" id="bRest">Restaurar desde ZIP</button></div>
-  <p class="muted" style="text-align:center">Versión ${APP_VER} · Los datos se guardan solo en este teléfono.</p>`;
-  $('#bPkg').onclick = cargarPaquete;
+  <div class="card"><h3>${esRO() ? '3. Cargar el avance (ZIP)' : 'Restaurar un avance'}</h3><p class="muted">${esRO() ? 'Cargue el ZIP de avance que le envía L´Arkad (primero el inicial y luego los diarios).' : 'Solo si cambió de teléfono o borró los datos, o para recibir el avance consolidado: elija el ZIP.'}</p>
+    <button class="btn sec block" id="bRest">${esRO() ? 'Cargar avance (ZIP)' : 'Restaurar desde ZIP'}</button></div>
+  ${S.gracia ? `<div class="alert">Período de gracia hasta ${esc(LIC.graciaHasta)}: solicite su licencia en Ajustes → Licencia.</div>` : ''}
+  <button class="btn sec block" id="bLic" style="margin-bottom:10px">Licencia (${esc(S.lic ? ROL_TXT[S.lic.r] + ' · hasta ' + S.lic.x : S.gracia ? 'período de gracia' : 'sin licencia')})</button>
+  <p class="muted" style="text-align:center">Versión ${APP_VER} · Dispositivo ${esc(S.dev)} · Los datos se guardan solo en este dispositivo.</p>`;
+  $('#bPkg').onclick = () => cargarPaquete();
   $('#bRest').onclick = restaurar;
+  $('#bLic').onclick = () => go('licencia');
   $('#bVer').onclick = async () => {
     const n = $('#iVer').value.trim(); if (!n) { toast('Escriba su nombre'); return; }
-    S.set.verificador = n; await saveSet(); tabRoot('secciones');
+    S.set.verificador = n; await saveSet(); tabRoot(esRO() ? 'tablero' : 'secciones');
   };
 }
 function elegirArchivo(accept) {
@@ -251,7 +352,7 @@ async function cargarPaquete() {
     if (!pkg.meta || pkg.meta.tipo !== 'CORTYVIS-PAQUETE') throw new Error('El archivo no es un paquete de la app.');
     await DB.put('kv', pkg, 'pkg_' + pkg.meta.planta);
     S.set.planta = pkg.meta.planta; S.set.paquetes = [...new Set([...(S.set.paquetes || []), pkg.meta.planta])]; await saveSet();
-    S.pkg = pkg; indexar(); toast('Paquete de la Planta ' + pkg.meta.planta.slice(1) + ' cargado'); render();
+    S.pkg = pkg; indexar(); toast('Paquete de la Planta ' + pkg.meta.planta.slice(1) + ' cargado'); if (S.rol === 'CONSULTA' && !S.set.verificador && S.lic) { S.set.verificador = S.lic.n; await saveSet(); } render();
   } catch (e) { alerta('No se pudo cargar el paquete', esc(e.message)); }
 }
 function vAjustes() {
@@ -262,22 +363,23 @@ function vAjustes() {
   <div class="card"><h3>Planta activa: ${esc(S.set.planta || '')}</h3>
     ${otras.map(p => `<button class="btn sec block" data-pl="${p}" style="margin-bottom:8px">Cambiar a la Planta ${p.slice(1)}</button>`).join('')}
     <button class="btn sec block" id="bPkg">Cargar otro paquete</button></div>
-  <div class="card"><h3>Respaldo</h3><button class="btn sec block" id="bRest">Restaurar desde ZIP</button></div>
+  <div class="card"><h3>${esRO() ? 'Avance' : 'Respaldo'}</h3><button class="btn sec block" id="bRest">${esRO() ? 'Cargar avance (ZIP)' : 'Restaurar desde ZIP'}</button></div>
+  <div class="card"><h3>Licencia</h3><p class="muted">${esc(S.lic ? ROL_TXT[S.lic.r] + ' · ' + S.lic.n + ' · vigente hasta ' + S.lic.x : S.gracia ? 'Período de gracia hasta ' + LIC.graciaHasta : 'Sin licencia')} · Dispositivo ${esc(S.dev)}</p><button class="btn sec block" id="bLic">Ver / renovar licencia</button></div>
   <div class="card"><h3>Almacenamiento</h3><p class="muted" id="stor">Calculando…</p></div>
   <p class="muted" style="text-align:center">Versión ${APP_VER}</p>`;
   $('#bVer').onclick = async () => { const n = $('#iVer').value.trim(); if (n) { S.set.verificador = n; await saveSet(); toast('Guardado'); setHeader('Ajustes'); } };
-  $('#bPkg').onclick = cargarPaquete; $('#bRest').onclick = restaurar;
-  document.querySelectorAll('[data-pl]').forEach(b => b.onclick = async () => { const p = await DB.get('kv', 'pkg_' + b.dataset.pl); if (!p) return; S.pkg = p; S.set.planta = b.dataset.pl; await saveSet(); indexar(); tabRoot('secciones'); });
+  $('#bPkg').onclick = () => cargarPaquete(); $('#bRest').onclick = restaurar; $('#bLic').onclick = () => go('licencia');
+  document.querySelectorAll('[data-pl]').forEach(b => b.onclick = async () => { const p = await DB.get('kv', 'pkg_' + b.dataset.pl); if (!p) return; S.pkg = p; S.set.planta = b.dataset.pl; await saveSet(); indexar(); tabRoot(esRO() ? 'tablero' : 'secciones'); });
   if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(e => { $('#stor').textContent = 'Usado: ' + (e.usage / 1048576).toFixed(1) + ' MB de ' + (e.quota / 1048576).toFixed(0) + ' MB disponibles.'; });
 }
 
 /* ----- Secciones ----- */
 function conteo(lista) {
-  const c = { PENDIENTE: 0, EN_PROCESO: 0, CORROBORADA: 0, ETIQUETADA_PEND: 0, CERRADA: 0, NO_ENCONTRADA: 0 };
+  const c = { PENDIENTE: 0, EN_PROCESO: 0, CORROBORADA: 0, ETIQUETADA_PEND: 0, POR_CONCILIAR: 0, CERRADA: 0, NO_ENCONTRADA: 0 };
   lista.forEach(b => c[estadoDe(S.st.get(b.id))]++); return c;
 }
 function barra(c, total) {
-  const seg = [['CERRADA', '#2E7D4F'], ['ETIQUETADA_PEND', '#D98E2B'], ['CORROBORADA', '#3B82B5'], ['NO_ENCONTRADA', '#B3261E'], ['EN_PROCESO', '#E0B54A']];
+  const seg = [['CERRADA', '#2E7D4F'], ['POR_CONCILIAR', '#7B5EA7'], ['ETIQUETADA_PEND', '#D98E2B'], ['CORROBORADA', '#3B82B5'], ['NO_ENCONTRADA', '#B3261E'], ['EN_PROCESO', '#E0B54A']];
   return '<div class="bar">' + seg.map(([k, col]) => c[k] ? `<i style="width:${100 * c[k] / total}%;background:${col}"></i>` : '').join('') + '</div>';
 }
 function vSecciones() {
@@ -285,13 +387,13 @@ function vSecciones() {
   const secs = secciones(), todas = maquinasPlanta(), c = conteo(todas);
   const cierres = S.set.secciones || {};
   $('#app').innerHTML = `
-  <div class="card"><div class="row"><div class="grow"><b>${todas.length} máquinas</b> <span class="muted">· ${c.CERRADA} cerradas · ${c.CORROBORADA + c.ETIQUETADA_PEND} corroboradas · ${c.NO_ENCONTRADA} no encontradas · ${c.PENDIENTE + c.EN_PROCESO} por revisar</span></div><button class="btn sec small" id="bAj">Ajustes</button></div>
+  <div class="card"><div class="row"><div class="grow"><b>${todas.length} máquinas</b> <span class="muted">· ${c.CERRADA} cerradas · ${c.POR_CONCILIAR + c.ETIQUETADA_PEND} por conciliar · ${c.CORROBORADA} sin sticker · ${c.NO_ENCONTRADA} no encontradas · ${c.PENDIENTE + c.EN_PROCESO} por revisar</span></div><button class="btn sec small" id="bAj">Ajustes</button></div>
     <div style="margin-top:8px">${barra(c, todas.length)}</div>
     <input type="search" id="q" placeholder="Buscar por código, código L´Arkad, serie o descripción" style="margin-top:10px">
     <div id="res" class="list"></div></div>
   <div class="card list">${secs.map(s => { const k = conteo(s.maq); const ci = cierres[S.set.planta + '-' + s.id] || {};
     return `<div class="secitem" data-sec="${s.id}"><span class="n">${s.id}</span><div class="grow"><div><b>${esc(s.nombre)}</b> ${ci.final ? '<span class="tag">Cierre final</span>' : ci.parcial ? '<span class="tag">Cierre parcial</span>' : ''}</div>
-      <div class="muted">${s.maq.length} máq. · ${k.CERRADA} cerradas · ${k.PENDIENTE + k.EN_PROCESO} por revisar</div><div style="margin-top:5px">${barra(k, s.maq.length)}</div></div><span>›</span></div>`; }).join('')}</div>`;
+      <div class="muted">${s.maq.length} máq. · ${k.CERRADA} cerradas · ${k.POR_CONCILIAR} por conciliar · ${k.PENDIENTE + k.EN_PROCESO} por revisar</div><div style="margin-top:5px">${barra(k, s.maq.length)}</div></div><span>›</span></div>`; }).join('')}</div>`;
   $('#bAj').onclick = () => go('ajustes');
   document.querySelectorAll('[data-sec]').forEach(e => e.onclick = () => go('seccion', { sec: e.dataset.sec }));
   $('#q').oninput = () => {
@@ -313,12 +415,12 @@ function vSeccion(p) {
   const f = S.filtroSec;
   const filtrar = b => { const st = S.st.get(b.id), e = estadoDe(st);
     if (f === 'PEND') return e === 'PENDIENTE' || e === 'EN_PROCESO';
-    if (f === 'ALERT') return st && (st.tecnico.req || st.vinculos.some(v => v.estado === 'PROPUESTO') || e === 'CORROBORADA' || e === 'ETIQUETADA_PEND');
+    if (f === 'ALERT') return st && (st.tecnico.req || st.conciliar || st.vinculos.some(v => v.estado === 'PROPUESTO') || e === 'CORROBORADA' || e === 'ETIQUETADA_PEND' || e === 'POR_CONCILIAR');
     if (f === 'CERR') return e === 'CERRADA' || e === 'NO_ENCONTRADA';
     return true; };
   const lista = sec.maq.filter(filtrar);
   $('#app').innerHTML = `
-  <div class="seg" style="margin-bottom:10px">${[['TODAS', 'Todas'], ['PEND', 'Por revisar'], ['ALERT', 'Seguimiento'], ['CERR', 'Cerradas']].map(([k, t]) => `<button data-f="${k}" class="${f === k ? 'on' : ''}">${t}</button>`).join('')}</div>
+  <div class="seg" style="margin-bottom:10px">${[['TODAS', 'Todas'], ['PEND', 'Por revisar'], ['ALERT', 'Por conciliar / seguim.'], ['CERR', 'Cerradas']].map(([k, t]) => `<button data-f="${k}" class="${f === k ? 'on' : ''}">${t}</button>`).join('')}</div>
   <div class="card list" id="lst">${lista.map(itemMaq).join('') || '<p class="muted">No hay máquinas en este filtro.</p>'}</div>
   <button class="btn sec block" id="bNueva">+ Registrar máquina nueva en ${esc(sec.id)}</button>`;
   document.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { S.filtroSec = b.dataset.f; render(); });
@@ -336,6 +438,7 @@ async function nuevaMaquina(sec, nombre, cuenta) {
   const b = { id, planta: S.set.planta, seccion: sec, seccionNombre: nombre || '', codOrig: '', codContOrig: '', desc: cuenta ? cuenta.nombre : '', marca: cuenta ? cuenta.marca : '', modelo: cuenta ? cuenta.modelo : '', anio: '', serie: '', pais: '', estado: '', thumb: '' };
   const st = defState(b); st.nuevo = true; st.base = b; st.existe = true;
   if (cuenta) st.vinculos.push({ cod: cuenta.cod, rol: 'PRINCIPAL', unidad: '', estado: 'PROPUESTO', origen: 'NUEVO', motivo: 'Máquina encontrada en planta (Buscar en contabilidad)', reemplaza: '', ts: now() });
+  await marcarConciliar(st, cuenta ? 'Máquina nueva, código candidato ' + cuenta.cod : 'Máquina nueva (no estaba en el primer levantamiento)');
   await guardar(st, 'MAQUINA_NUEVA', cuenta ? 'Vinculada a ' + cuenta.cod : '');
   go('ficha', { id });
 }
@@ -409,6 +512,10 @@ async function vFicha(p) {
   <div class="card"><h3>5. Código de activo (contabilidad)</h3>
     ${b.sug && !b.sug.cod ? `<div class="alert ${b.sug.conf === 'SIN SUGERENCIA' ? 'bad' : ''}">${b.sug.conf === 'SIN SUGERENCIA' ? 'Sin sugerencia: ninguna cuenta de Cortyvis se parece. Registre bien los datos de la placa; se revisa en escritorio.' : 'Sin cuenta libre: las cuentas parecidas ya se sugirieron para otras máquinas. Revise las opciones o registre los datos de la placa.'}</div>` : ''}
     ${bloqueSerie(st)}
+    ${st.conciliar ? `<div class="alert info" style="border-color:#7B5EA7">Enviada a conciliación ${esc(fmtFecha(st.conciliar.ts))}${st.conciliar.motivo ? ': ' + esc(st.conciliar.motivo) : ''}. El código se define con la contadora y el técnico.</div>
+      <button class="btn sec small" data-a="desconc" style="margin-top:6px">Quitar de conciliación</button>`
+      : (!activos(st).some(v => ['CONFIRMADO', 'APROBADO'].includes(v.estado)) ? `<button class="btn block" data-a="conc" style="margin-top:8px;background:#7B5EA7;border-color:#7B5EA7">Enviar a conciliación</button>
+      <p class="muted" style="margin:4px 0 0">Úselo cuando no esté completamente seguro del código: la máquina queda lista en campo y el código se concilia al final.</p>` : '')}
     ${vis.length ? '' : `<label class="row" style="font-size:14px;margin-top:8px"><input type="checkbox" data-c="sinCuenta" ${st.sinCuenta ? 'checked' : ''}> Confirmo que no tiene código de activo (sobrante)</label>`}
   </div>
   ${vis.map(v => tarjetaV(v, st.vinculos.indexOf(v))).join('')}
@@ -469,19 +576,33 @@ async function usarCodigo(id, cod, origen) {
   const mot = (origen === 'SERIE_PLACA' ? 'La serie de la placa coincide con este código' : 'Elegido de las opciones sugeridas') + (apr ? ' · requiere aprobación (vendido, fuera del universo o sin Módulo)' : '');
   st.vinculos.push({ cod, rol: 'PRINCIPAL', unidad: '', estado: apr ? 'PROPUESTO' : 'CONFIRMADO', origen, motivo: mot, reemplaza: ant ? ant.cod : '', ts: now() });
   if (st.existe == null) st.existe = true; st.sinCuenta = false;
+  if (apr) await marcarConciliar(st, 'Código ' + cod + ' vendido, fuera del universo o sin Módulo'); else if (!st.vinculos.some(x => x.estado === 'PROPUESTO')) st.conciliar = null;
   await guardar(st, 'CODIGO_' + origen, (ant ? ant.cod + ' → ' : '') + cod); render();
 }
 function setPath(o, path, val) { const ks = path.split('.'); let x = o; while (ks.length > 1) x = x[ks.shift()]; x[ks[0]] = val; }
 function ligarFicha(id) {
   const app = $('#app');
+  if (esRO()) { app.querySelectorAll('input,textarea,select').forEach(e => e.disabled = true); app.querySelectorAll('[data-zoom]').forEach(el => el.onclick = () => modal(`<img src="${el.dataset.zoom}" style="width:100%;border-radius:10px"><button class="btn block" style="margin-top:10px" onclick="this.closest('.modal').remove()">Cerrar</button>`)); return; }
   app.querySelectorAll('[data-k]').forEach(el => el.onchange = async () => { const st = getSt(id); setPath(st, el.dataset.k, el.value.trim()); if (el.dataset.k.startsWith('placa.') && !st.existe) st.existe = true; await guardar(st, 'EDITAR', el.dataset.k + ' = ' + el.value.trim()); render(); });
   app.querySelectorAll('[data-b]').forEach(el => el.onchange = async () => { const st = getSt(id); st.base[el.dataset.b] = el.value.trim(); await guardar(st, 'EDITAR', 'datos.' + el.dataset.b); });
   app.querySelectorAll('[data-c]').forEach(el => el.onchange = async () => { const st = getSt(id); setPath(st, el.dataset.c, el.checked); await guardar(st, 'EDITAR', el.dataset.c + ' = ' + el.checked); render(); });
   app.querySelectorAll('[data-zoom]').forEach(el => el.onclick = () => modal(`<img src="${el.dataset.zoom}" style="width:100%;border-radius:10px"><button class="btn block" style="margin-top:10px" onclick="this.closest('.modal').remove()">Cerrar</button>`));
   app.querySelectorAll('[data-a]').forEach(el => el.onclick = () => accion(id, el.dataset.a, el.dataset));
 }
+async function marcarConciliar(st, motivo) { st.conciliar = { ts: now(), motivo: motivo || '', por: S.set.verificador || '' }; if (st.existe == null) st.existe = true; }
 async function accion(id, a, d) {
+  if (esRO()) return;
   const st = getSt(id); const b = base(id);
+  if (a === 'conc') {
+    const m = modal(`<h2>Enviar a conciliación</h2><p>La máquina queda lista en campo (datos, fotos y sticker) y su código de activo se define al final con la contadora y el técnico.</p>
+      <label class="f">Motivo (opcional)</label><select id="cS"><option>Sin serie en la contabilidad de Cortyvis</option><option>Varias cuentas iguales: no se distingue cuál es</option><option>Placa ilegible</option><option>No hay cuenta parecida (posible alta)</option><option>Datos de placa no coinciden con la cuenta</option><option>Otro</option></select>
+      <textarea id="cT" placeholder="Detalle (opcional)" style="margin-top:6px"></textarea><div class="row" style="margin-top:12px"><button class="btn sec grow" data-n>Cancelar</button><button class="btn grow" data-s>Enviar</button></div>`);
+    m.querySelector('[data-n]').onclick = () => m.remove();
+    m.querySelector('[data-s]').onclick = async () => { const t = m.querySelector('#cT').value.trim(); const mot = m.querySelector('#cS').value + (t ? ': ' + t : ''); m.remove();
+      await marcarConciliar(st, mot); await guardar(st, 'ENVIAR_CONCILIACION', mot); render(); };
+    return;
+  }
+  if (a === 'desconc') { st.conciliar = null; await guardar(st, 'QUITAR_CONCILIACION', ''); return render(); }
   if (a === 'existe') { st.existe = d.v === '1'; await guardar(st, 'EXISTE', String(st.existe)); return render(); }
   if (a === 'modelo') { if (d.v === 'NUEVA') { st.modeloFoto = 'NUEVA'; await guardar(st); return tomarFoto(id, 'MODELO'); } st.modeloFoto = 'ACTUAL'; st.existe = st.existe == null ? true : st.existe; await guardar(st, 'FOTO_MODELO', 'Usa la foto actual'); return render(); }
   if (a === 'estf') { st.estadoFisico = d.v; if (st.existe == null) st.existe = true; await guardar(st, 'ESTADO', d.v); return render(); }
@@ -490,8 +611,10 @@ async function accion(id, a, d) {
   if (a === 'vconf') {
     const v = st.vinculos[+d.i]; const c = S.cuentas.get(v.cod);
     if (bloqueado(st, v)) { alerta('Falta la placa', 'Para confirmar un código de confianza ' + esc(v.conf) + ', escriba la serie de la placa y tome su foto (o marque placa ilegible con motivo).'); return; }
-    if (requiereAprob(c)) { const m = await pedirMotivo('Confirmar cuenta ' + v.cod, '<div class="alert">Esta cuenta requiere aprobación del coordinador (vendida, fuera del universo o sin Módulo).</div>'); if (!m) return; v.estado = 'PROPUESTO'; v.motivo = m; }
-    else v.estado = 'CONFIRMADO';
+    if (requiereAprob(c)) {
+      if (!await confirmar('Este código se concilia', 'El código ' + esc(v.cod) + ' está vendido en libros, fuera del grupo 0003/0004 o sin Módulo. Quedará como <b>candidato</b> y la máquina pasará a conciliación con la contadora y el técnico.', 'Enviar a conciliación')) return;
+      v.estado = 'PROPUESTO'; v.motivo = 'Candidato: vendido, fuera del universo o sin Módulo'; await marcarConciliar(st, 'Código ' + v.cod + ' vendido, fuera del universo o sin Módulo');
+    } else { v.estado = 'CONFIRMADO'; if (!st.vinculos.some(x => x.estado === 'PROPUESTO')) st.conciliar = null; }
     v.ts = now(); await guardar(st, 'CUENTA_' + v.estado, v.cod); return render();
   }
   if (a === 'vcamb') {
@@ -501,6 +624,7 @@ async function accion(id, a, d) {
     const m = await pedirMotivo('Cambiar ' + v.cod + ' → ' + c.cod); if (!m) return;
     v.estado = 'REEMPLAZADO'; v.ts = now();
     st.vinculos.push({ cod: c.cod, rol: v.rol, unidad: v.unidad, estado: 'PROPUESTO', origen: 'REASIGNADO', motivo: m, reemplaza: v.cod, ts: now() });
+    await marcarConciliar(st, 'Código candidato ' + c.cod + ' por búsqueda manual: ' + m);
     await guardar(st, 'CUENTA_REASIGNADA', v.cod + ' → ' + c.cod + ' · ' + m); return render();
   }
   if (a === 'vquitar') {
@@ -520,6 +644,7 @@ async function accion(id, a, d) {
     if (st.existe == null) st.existe = true;
     st.sinCuenta = false;
     st.vinculos.push({ cod: c.cod, rol, unidad, estado: 'PROPUESTO', origen: 'AGREGADO', motivo: m, reemplaza: '', ts: now() });
+    await marcarConciliar(st, 'Código adicional candidato ' + c.cod + ' (' + ROLES[rol] + '): ' + m);
     await guardar(st, 'CUENTA_AGREGADA', c.cod + ' ' + rol + ' ' + unidad + ' · ' + m); return render();
   }
   if (a === 'escSticker') {
@@ -620,11 +745,51 @@ function vContabilidad() {
   document.querySelectorAll('#lst [data-c]').forEach(e => e.onclick = () => {
     const c = S.cuentas.get(e.dataset.c); const secs = secciones();
     const m = modal(`<h2>${esc(c.cod)}</h2><div class="kv"><span>Nombre</span><span>${esc(c.nombre)}</span><span>Grupo</span><span>${esc(c.grupo)} ${esc(c.grupoNombre)}</span><span>Marca / modelo</span><span>${esc(c.marca)} ${esc(c.modelo)}</span><span>Serie</span><span>${esc(c.serie) || '—'}</span><span>Ubicación</span><span>${esc(c.ubicacion || c.cc)}</span><span>Compra</span><span>${esc(c.fechaCompra || c.fInc)}</span><span>Estado libros</span><span>${esc(c.estadoLibros)}</span><span>Costo / libros</span><span>${money(c.costo)} / ${money(c.libros)}</span></div>
-      <label class="f">Registrar como máquina nueva en la sección</label><select id="s">${secs.map(s => `<option value="${s.id}">${s.id} · ${esc(s.nombre)}</option>`).join('')}</select>
-      <div class="row" style="margin-top:12px"><button class="btn sec grow" data-n>Cerrar</button><button class="btn grow" data-s>Registrar</button></div>`);
+      ${esRO() ? '<div class="row" style="margin-top:12px"><button class="btn sec grow" data-n>Cerrar</button></div>' : `<label class="f">Registrar como máquina nueva en la sección</label><select id="s">${secs.map(s => `<option value="${s.id}">${s.id} · ${esc(s.nombre)}</option>`).join('')}</select>
+      <div class="row" style="margin-top:12px"><button class="btn sec grow" data-n>Cerrar</button><button class="btn grow" data-s>Registrar</button></div>`}`);
     m.querySelector('[data-n]').onclick = () => m.remove();
-    m.querySelector('[data-s]').onclick = () => { const s = secs.find(x => x.id === m.querySelector('#s').value); m.remove(); nuevaMaquina(s.id, s.nombre, c); };
+    if (!esRO()) m.querySelector('[data-s]').onclick = () => { const s = secs.find(x => x.id === m.querySelector('#s').value); m.remove(); nuevaMaquina(s.id, s.nombre, c); };
   });
+}
+
+/* ----- Tablero (consulta, pensado para PC) ----- */
+function vTablero() {
+  const pl = S.set.planta; setHeader('Tablero · Planta ' + pl.slice(1), (S.lic ? S.lic.n + ' · ' : '') + 'solo lectura');
+  const T = S.tab = S.tab || { q: '' }; const q = norm(T.q);
+  const todas = maquinasPlanta(), k = conteo(todas), secs = secciones();
+  const nuevas = todas.filter(b => { const st = S.st.get(b.id); return st && st.nuevo; }).length;
+  // Universo cuentas: enlazadas = código confirmado en una máquina cerrada (cualquier planta)
+  const enl = new Set(); for (const st of S.st.values()) if (estadoDe(st) === 'CERRADA') activos(st).forEach(v => { if (['CONFIRMADO', 'APROBADO'].includes(v.estado)) enl.add(v.cod); });
+  const cand = new Map(); for (const st of S.st.values()) if (estadoDe(st) !== 'CERRADA') activos(st).forEach(v => { if (!cand.has(v.cod)) cand.set(v.cod, []); cand.get(v.cod).push(st.id); });
+  const univ = [...S.cuentas.values()].filter(c => (c.grupo === '0003' || c.grupo === '0004') && c.estadoLibros !== 'VENDIDO');
+  const abiertas = univ.filter(c => !enl.has(c.cod)); const valAb = abiertas.reduce((s, c) => s + (+c.libros || 0), 0);
+  const conc = todas.filter(b => { const st = S.st.get(b.id); return st && (estadoDe(st) === 'POR_CONCILIAR' || st.conciliar); });
+  const filtM = conc.filter(b => !q || [b.id, b.desc, b.marca, b.serie].concat((S.st.get(b.id).vinculos || []).map(v => v.cod)).some(x => norm(x).includes(q)));
+  const filtC = abiertas.filter(c => !q || [c.cod, c.nombre, c.marca, c.modelo, c.serie].some(x => norm(x).includes(q))).sort((a, b) => (b.libros || 0) - (a.libros || 0));
+  const kpi = (n, t, col) => `<div class="kpi"><b style="color:${col || 'var(--esm)'}">${n}</b><span>${t}</span></div>`;
+  const plantas = (S.set.paquetes || []);
+  $('#app').innerHTML = `
+  ${plantas.length > 1 ? `<div class="seg" style="margin-bottom:10px">${plantas.map(p => `<button data-pl="${p}" class="${p === pl ? 'on' : ''}">Planta ${p.slice(1)}</button>`).join('')}</div>` : ''}
+  <div class="card"><h3>Universo 1 · Máquinas (levantamiento + nuevas)</h3><div class="kpis">
+    ${kpi(todas.length, 'máquinas')}${kpi(k.CERRADA, 'cerradas (seguras)', '#2E7D4F')}${kpi(k.POR_CONCILIAR + k.ETIQUETADA_PEND, 'por conciliar', '#7B5EA7')}
+    ${kpi(k.PENDIENTE + k.EN_PROCESO + k.CORROBORADA, 'por revisar en planta', '#B7791F')}${kpi(k.NO_ENCONTRADA, 'no encontradas', '#B3261E')}${kpi(nuevas, 'nuevas (no estaban)')}</div>
+    <div style="margin-top:10px">${barra(k, todas.length || 1)}</div></div>
+  <div class="card"><h3>Universo 2 · Códigos de activo 0003 y 0004 (no vendidos)</h3><div class="kpis">
+    ${kpi(univ.length, 'códigos')}${kpi(univ.length - abiertas.length, 'enlazados a máquina cerrada', '#2E7D4F')}${kpi(abiertas.length, 'abiertos', '#7B5EA7')}${kpi(money(valAb), 'valor en libros abierto', '#7B5EA7')}</div></div>
+  <div class="card"><h3>Avance por sección</h3><div class="tw"><table class="tbl"><tr><th>Sección</th><th>Nombre</th><th>Máq.</th><th>Cerradas</th><th>Por conciliar</th><th>Por revisar</th><th>No encontr.</th><th style="width:30%">Avance</th></tr>
+    ${secs.map(s => { const c = conteo(s.maq); return `<tr><td><b>${s.id}</b></td><td>${esc(s.nombre)}</td><td>${s.maq.length}</td><td>${c.CERRADA}</td><td>${c.POR_CONCILIAR + c.ETIQUETADA_PEND}</td><td>${c.PENDIENTE + c.EN_PROCESO + c.CORROBORADA}</td><td>${c.NO_ENCONTRADA}</td><td>${barra(c, s.maq.length)}</td></tr>`; }).join('')}</table></div></div>
+  <div class="card"><input type="search" id="tq" placeholder="Filtrar máquinas y códigos (código, descripción, marca, serie)" value="${esc(T.q)}"></div>
+  <div class="card"><h3>Máquinas por conciliar (${filtM.length})</h3><div class="tw"><table class="tbl"><tr><th>Máquina</th><th>Sección</th><th>Descripción</th><th>Placa: serie · marca · modelo</th><th>Código(s) candidato(s)</th><th>Motivo</th></tr>
+    ${filtM.slice(0, 400).map(b => { const st = S.st.get(b.id); const cs = activos(st).map(v => v.cod).join(', ');
+      return `<tr data-id="${esc(b.id)}" class="lnk"><td><b>${esc(b.id)}</b></td><td>${esc(b.seccion)}</td><td>${esc(b.desc)}</td><td>${esc([st.placa.serie || (st.placa.ilegible ? 'ilegible' : ''), st.placa.marca, st.placa.modelo].filter(Boolean).join(' · '))}</td><td>${esc(cs) || '—'}</td><td>${esc(st.conciliar ? st.conciliar.motivo : 'Código candidato por definir')}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">Ninguna</td></tr>'}</table></div></div>
+  <div class="card"><h3>Códigos de activo abiertos (${filtC.length})</h3><div class="tw"><table class="tbl"><tr><th>Código</th><th>Nombre contable</th><th>Marca · modelo · serie</th><th>Centro de costo</th><th>Estado libros</th><th style="text-align:right">Valor libros</th><th>Candidato de</th></tr>
+    ${filtC.slice(0, 400).map(c => `<tr><td><b>${esc(c.cod)}</b></td><td>${esc(c.nombre)}</td><td>${esc([c.marca || c.fabricante, c.modelo, c.serie].filter(Boolean).join(' · '))}</td><td>${esc(c.cc)}</td><td>${esc(c.estadoLibros)}</td><td style="text-align:right">${money(c.libros)}</td><td>${esc((cand.get(c.cod) || []).join(', '))}</td></tr>`).join('')}</table></div>
+    ${filtC.length > 400 ? `<p class="muted">Se muestran 400 de ${filtC.length}; use el filtro.</p>` : ''}</div>
+  <div class="row"><button class="btn sec grow" id="tAj">Ajustes y avance</button></div>`;
+  $('#tq').onchange = () => { T.q = $('#tq').value; render(); };
+  document.querySelectorAll('tr[data-id]').forEach(e => e.onclick = () => go('ficha', { id: e.dataset.id }));
+  document.querySelectorAll('[data-pl]').forEach(b => b.onclick = async () => { const p = await DB.get('kv', 'pkg_' + b.dataset.pl); if (!p) return; S.pkg = p; S.set.planta = b.dataset.pl; await saveSet(); indexar(); render(); });
+  $('#tAj').onclick = () => go('ajustes');
 }
 
 /* ----- Coordinador ----- */
@@ -643,25 +808,23 @@ async function vCoordinador() {
     };
     return;
   }
-  const props = [], tecn = [];
-  for (const st of S.st.values()) { if (st.planta !== S.set.planta) continue; st.vinculos.forEach((v, i) => { if (v.estado === 'PROPUESTO') props.push({ st, v, i }); }); if (st.tecnico.req) tecn.push(st); }
+  const conc = [], tecn = [];
+  for (const st of S.st.values()) { if (st.planta !== S.set.planta) continue; if (st.conciliar || st.vinculos.some(v => v.estado === 'PROPUESTO')) conc.push(st); if (st.tecnico.req) tecn.push(st); }
   const secs = secciones(), cierres = S.set.secciones || {};
   $('#app').innerHTML = `
-  <div class="card"><div class="row"><h3 class="grow" style="margin:0">Aprobaciones pendientes (${props.length})</h3><button class="btn sec small" id="bLock">Salir</button></div>
-    ${props.map(({ st, v, i }) => { const c = S.cuentas.get(v.cod); return `<div style="border-top:1px solid var(--lin);padding:9px 0">
-      <div><b data-go="${esc(st.id)}" style="text-decoration:underline">${esc(st.id)}</b> → <b>${esc(v.cod)}</b> <span class="tag">${ROLES[v.rol]}${v.unidad ? ' ' + esc(v.unidad) : ''}</span> <span class="tag">${esc(v.origen)}</span></div>
-      <div class="muted">${c ? esc(c.nombre) + ' · ' + esc(c.estadoLibros) + ' · grupo ' + esc(c.grupo) : 'Cuenta no encontrada'}${v.reemplaza ? ' · reemplaza a ' + esc(v.reemplaza) : ''}</div>
-      <div class="muted">Motivo: ${esc(v.motivo)} · ${esc(st.verificador)}</div>
-      <div class="row" style="margin-top:6px"><button class="btn small" data-ap="${esc(st.id)}|${i}">Aprobar</button><button class="btn sec small" data-re="${esc(st.id)}|${i}">Rechazar</button></div></div>`; }).join('') || '<p class="muted">No hay cambios por aprobar.</p>'}</div>
+  <div class="card"><div class="row"><h3 class="grow" style="margin:0">Por conciliar (${conc.length})</h3><button class="btn sec small" id="bLock">Salir</button></div>
+    <p class="muted">El código de estas máquinas se define con la contadora y el técnico. El coordinador no aprueba códigos.</p>
+    ${conc.slice(0, 60).map(st => { const cand = st.vinculos.filter(v => ['ORIGINAL', 'PROPUESTO'].includes(v.estado)).map(v => v.cod).join(', ');
+      return `<div class="it" data-go="${esc(st.id)}"><div class="grow"><b>${esc(st.id)}</b> <span class="muted">${esc((base(st.id) || {}).desc || '')}</span><div class="muted">${cand ? 'Candidato: ' + esc(cand) + ' · ' : ''}${esc(st.conciliar ? st.conciliar.motivo : '')}</div></div></div>`; }).join('') || '<p class="muted">Ninguna.</p>'}
+    ${conc.length > 60 ? `<p class="muted">… y ${conc.length - 60} más (ver la exportación).</p>` : ''}</div>
   <div class="card"><h3>Requieren técnico (${tecn.length})</h3>${tecn.map(st => `<div class="it" data-go="${esc(st.id)}"><div class="grow"><b>${esc(st.id)}</b><div class="muted">${esc(st.tecnico.motivo)}</div></div></div>`).join('') || '<p class="muted">Ninguna.</p>'}</div>
   <div class="card"><h3>Cierre por sección</h3>${secs.map(s => { const k = conteo(s.maq), ci = cierres[S.set.planta + '-' + s.id] || {};
-      const pendProp = s.maq.some(b => { const st = S.st.get(b.id); return st && (st.vinculos.some(v => v.estado === 'PROPUESTO') || st.tecnico.req); });
-      const puedeP = !k.PENDIENTE && !k.EN_PROCESO && !pendProp, puedeF = puedeP && !k.CORROBORADA && !k.ETIQUETADA_PEND;
+      const puedeP = !k.PENDIENTE && !k.EN_PROCESO, puedeF = puedeP && !k.CORROBORADA;
       return `<div style="border-top:1px solid var(--lin);padding:9px 0"><div><b>${s.id}</b> ${esc(s.nombre)}</div>
-      <div class="muted">${s.maq.length} máq. · ${k.CERRADA} cerradas · ${k.CORROBORADA} sin sticker · ${k.ETIQUETADA_PEND} pend. aprobación · ${k.NO_ENCONTRADA} no encontradas · ${k.PENDIENTE + k.EN_PROCESO} por revisar</div>
+      <div class="muted">${s.maq.length} máq. · ${k.CERRADA} cerradas · ${k.CORROBORADA} sin sticker · ${k.POR_CONCILIAR + k.ETIQUETADA_PEND} por conciliar · ${k.NO_ENCONTRADA} no encontradas · ${k.PENDIENTE + k.EN_PROCESO} por revisar</div>
       <div class="row" style="margin-top:6px">${ci.parcial ? `<span class="tag">Parcial ${esc(fmtFecha(ci.parcial))}</span>` : `<button class="btn small" data-cp="${s.id}" ${puedeP ? '' : 'disabled'}>Cierre parcial</button>`}
         ${ci.final ? `<span class="tag">Final ${esc(fmtFecha(ci.final))}</span>` : `<button class="btn small" data-cf="${s.id}" ${puedeF ? '' : 'disabled'}>Cierre final</button>`}</div></div>`; }).join('')}
-    <p class="muted">Cierre parcial: todo revisado y sin aprobaciones pendientes (pueden faltar stickers de máquinas nuevas). Cierre final: todas cerradas o no encontradas.</p></div>`;
+    <p class="muted">Cierre parcial: todas las máquinas revisadas (pueden faltar stickers de máquinas nuevas). Cierre final: todas cerradas, por conciliar o no encontradas.</p></div>`;
   $('#bLock').onclick = () => { S.coordHasta = 0; render(); };
   document.querySelectorAll('[data-go]').forEach(e => e.onclick = () => go('ficha', { id: e.dataset.go }));
   const decidir = async (key, ok) => {
@@ -684,6 +847,7 @@ async function vCoordinador() {
 /* ----- Exportar / restaurar ----- */
 async function vExportar() {
   setHeader('Exportar');
+  if (!S.pkg) { $('#app').innerHTML = '<div class="alert">No hay paquete cargado en este teléfono.</div>'; return; }
   const keys = (await DB.keys('fotos')).filter(k => String(k).startsWith(S.set.planta + '-'));
   let nuevas = 0; for (const k of keys) { const r = await DB.get('fotos', k); if (r && !r.exportado) nuevas++; }
   const c = conteo(maquinasPlanta());
@@ -708,7 +872,7 @@ function filasExport() {
     maq.push({ Codigo: b.id, Planta: b.planta, Seccion: b.seccion, NombreSeccion: b.seccionNombre, Nueva: s.nuevo ? 'SI' : '', Estado: ESTADOS[e], Existe: s.existe === true ? 'SI' : s.existe === false ? 'NO' : '',
       CodigoLArkadOriginal: b.codOrig, CodigoNuevo: s.codNuevo, Descripcion: b.desc, Marca_Lev: b.marca, Modelo_Lev: b.modelo, Anio_Lev: b.anio, Serie_Lev: b.serie, Pais_Lev: b.pais, Estado_Lev: b.estado,
       Serie_Placa: s.placa.serie, Marca_Placa: s.placa.marca, Modelo_Placa: s.placa.modelo, Anio_Placa: s.placa.anio, PlacaIlegible: s.placa.ilegible ? 'SI: ' + s.placa.motivoIlegible : '',
-      EstadoFisico: s.estadoFisico, Ubicacion: s.ubicacionOk === true ? 'CORRECTA' : s.ubicacionOk === false ? 'OTRA: ' + s.ubicacionNueva : '', ModuloDe: s.moduloDe, SinCuenta: s.sinCuenta ? 'SI' : '',
+      EstadoFisico: s.estadoFisico, Ubicacion: s.ubicacionOk === true ? 'CORRECTA' : s.ubicacionOk === false ? 'OTRA: ' + s.ubicacionNueva : '', ModuloDe: s.moduloDe, SinCuenta: s.sinCuenta ? 'SI' : '', PorConciliar: s.conciliar ? 'SI: ' + s.conciliar.motivo : '',
       CodigosActivo: activos(s).map(v => v.cod + ' (' + VEST[v.estado] + ')').join('; '),
       Sugerido_Codigo: b.sug ? b.sug.cod : '', Sugerido_Confianza: b.sug ? b.sug.conf : '', Sugerido_Motivos: b.sug ? b.sug.mot : '', Enlace_1erLevantamiento: b.codContOrig || '',
       SerieEnContabilidad: serieUtil(s.placa.serie) ? cuentasPorSerie(s.placa.serie).map(c => c.cod).join('; ') : '', RequiereTecnico: s.tecnico.req ? 'SI' : '', MotivoTecnico: s.tecnico.motivo,
@@ -736,6 +900,7 @@ async function exportar(todas) {
   const hoja = (rows, name) => XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{ '(sin datos)': '' }]), name);
   hoja(maq, 'Maquinas'); hoja(vins, 'Vinculos'); hoja(logs.map(l => ({ Fecha: l.ts, Verificador: l.verificador, Codigo: l.id, Accion: l.accion, Detalle: l.detalle })), 'Bitacora');
   hoja(tec, 'PendientesTecnico'); hoja(stk, 'StickersPorImprimir'); hoja(secs, 'Secciones');
+  hoja(maq.filter(r => r.Estado === ESTADOS.POR_CONCILIAR || r.PorConciliar).map(r => ({ Codigo: r.Codigo, Seccion: r.Seccion, Descripcion: r.Descripcion, Serie_Placa: r.Serie_Placa, Marca_Placa: r.Marca_Placa, Modelo_Placa: r.Modelo_Placa, Candidatos: r.CodigosActivo, Motivo: r.PorConciliar })), 'PorConciliar');
   zip.file(nombre + '.xlsx', XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
   const estados = [...S.st.values()].filter(s => s.planta === S.set.planta);
   zip.file('estado.json', JSON.stringify({ meta: { tipo: 'CORTYVIS-AVANCE', version: 1, app: APP_VER, planta: S.set.planta, verificador: S.set.verificador, generado: now() }, estados, log: logs, secciones: S.set.secciones || {} }));
@@ -780,12 +945,14 @@ async function init() {
     S.set = (await DB.get('kv', 'settings')) || {};
     if (S.set.planta) { S.pkg = await DB.get('kv', 'pkg_' + S.set.planta); indexar(); }
     (await DB.all('m')).forEach(st => S.st.set(st.id, st));
+    S.dev = await idDispositivo(); await aplicarLicencia();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  } catch (e) { $('#app').innerHTML = '<div class="alert bad">No se pudo abrir el almacenamiento del teléfono: ' + esc(e.message) + '</div>'; return; }
+  } catch (e) { $('#app').innerHTML = '<div class="alert bad">No se pudo abrir el almacenamiento del dispositivo: ' + esc(e.message) + '</div>'; return; }
   $('#hBack').onclick = back;
   $('#fab').onclick = abrirPorQR;
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => tabRoot(b.dataset.t));
-  S.stack = [{ name: S.pkg && S.set.verificador ? 'secciones' : 'inicio', params: {} }];
+  window.addEventListener('resize', () => document.body.classList.toggle('pc', window.innerWidth >= 1000));
+  S.stack = [{ name: !S.rol || S.rol === 'VENCIDA' ? 'licencia' : S.pkg && S.set.verificador ? (S.rol === 'CONSULTA' ? 'tablero' : 'secciones') : 'inicio', params: {} }];
   render();
   if ('serviceWorker' in navigator) {
     // Si llega una versión nueva de la app, recargar una vez para usarla
